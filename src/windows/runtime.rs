@@ -35,6 +35,7 @@ const BOOT_LIMIT: Duration = Duration::from_secs(15);
 #[derive(Default)]
 pub struct Options {
     pub paused: bool,
+    pub background: bool,
     pub benchmark: bool,
     pub duration: Option<Duration>,
 }
@@ -58,6 +59,10 @@ pub struct View {
     pub audio: crate::audio::AudioStatus,
     /// User pause intent, independent of session gating or audio availability.
     pub paused: bool,
+    pub notice_checked: bool,
+    pub notice_required: bool,
+    pub notice_saving: bool,
+    pub notice_error: Option<String>,
     pub busy: bool,
     pub last_error: Option<String>,
     pub finished: bool,
@@ -72,6 +77,7 @@ struct Shared {
     stop: AtomicBool,
     desktop_active: AtomicBool,
     desktop_epoch: AtomicU64,
+    notice_ack_requested: AtomicBool,
     wake: Sender<()>,
 }
 
@@ -92,9 +98,9 @@ impl Controller {
                     active: None,
                     availability: crate::audio::Availability::Initializing,
                     manual_paused: paused,
-                    can_select: true,
-                    can_enumerate: true,
-                    can_retry: true,
+                    can_select: false,
+                    can_enumerate: false,
+                    can_retry: false,
                 },
                 snapshot: Snapshot {
                     state: EngineState::Starting,
@@ -102,6 +108,10 @@ impl Controller {
                     volume: config.volume,
                 },
                 paused,
+                notice_checked: false,
+                notice_required: false,
+                notice_saving: false,
+                notice_error: None,
                 busy: true,
                 last_error: None,
                 finished: false,
@@ -113,6 +123,7 @@ impl Controller {
             stop: AtomicBool::new(false),
             desktop_active: AtomicBool::new(false),
             desktop_epoch: AtomicU64::new(0),
+            notice_ack_requested: AtomicBool::new(false),
             wake,
         });
         Ok((Self { shared }, wakes))
@@ -151,6 +162,13 @@ impl Controller {
     pub fn set_desktop_active(&self, active: bool) {
         self.shared.desktop_active.store(active, Ordering::Release);
         self.shared.desktop_epoch.fetch_add(1, Ordering::AcqRel);
+        let _ = self.shared.wake.try_send(());
+    }
+    /// In-process only: triggered exclusively by the native disclosure dialog.
+    pub fn request_notice_acknowledge(&self) {
+        self.shared
+            .notice_ack_requested
+            .store(true, Ordering::Release);
         let _ = self.shared.wake.try_send(());
     }
 }
@@ -273,6 +291,12 @@ struct State {
     keys: Receiver<Press>,
     input_status: Receiver<input::Status>,
     input_ready: bool,
+    input_started_at: Option<Instant>,
+    notice_checked: bool,
+    notice_acknowledged: bool,
+    notice_required: bool,
+    notice_saving: bool,
+    notice_error: Option<String>,
     audio: Option<Supervisor>,
     output: Option<Output>,
     packs: Option<Worker>,
@@ -312,6 +336,12 @@ impl State {
             keys: never(),
             input_status: never(),
             input_ready: false,
+            input_started_at: None,
+            notice_checked: false,
+            notice_acknowledged: false,
+            notice_required: false,
+            notice_saving: false,
+            notice_error: None,
             audio: None,
             output: None,
             packs: None,
@@ -365,16 +395,58 @@ impl State {
         self.server = Some(server);
         self.commands = commands;
         self.pipe_failures = failures;
-        let input = Input::spawn()?;
-        self.keys = input.events();
-        self.input_status = input.status();
-        self.input = Some(input);
+        // Do not spawn Input or register RIDEV_INPUTSINK until durable notice acknowledgement.
         let audio = Supervisor::spawn()?;
         self.audio = Some(audio);
         self.packs = Some(Worker::spawn(self.paths.clone())?);
         self.submit(Change::Bootstrap, None, Instant::now() + BOOT_LIMIT)?;
         self.publish(false);
         Ok(true)
+    }
+
+    fn ensure_input_started(&mut self) -> Result<()> {
+        if self.input.is_some() || !self.notice_acknowledged || self.stopping.is_some() {
+            return Ok(());
+        }
+        let input = Input::spawn()?;
+        self.keys = input.events();
+        self.input_status = input.status();
+        self.input_ready = false;
+        self.input_started_at = Some(Instant::now());
+        self.input = Some(input);
+        Ok(())
+    }
+
+    fn process_notice_request(&mut self) {
+        if !self
+            .shared
+            .notice_ack_requested
+            .swap(false, Ordering::AcqRel)
+        {
+            return;
+        }
+        if self.stopping.is_some()
+            || !self.notice_checked
+            || self.notice_acknowledged
+            || self.notice_saving
+        {
+            return;
+        }
+        match self.submit(
+            Change::AcknowledgeNotice,
+            None,
+            Instant::now() + Duration::from_secs(10),
+        ) {
+            Ok(()) => {
+                self.notice_saving = true;
+                self.notice_error = None;
+                self.dirty = true;
+            }
+            Err(error) => {
+                self.notice_error = Some(format!("{error:#}"));
+                self.dirty = true;
+            }
+        }
     }
 
     fn dispatch(&mut self) -> Result<()> {
@@ -393,6 +465,7 @@ impl State {
             }
             self.apply_desktop();
             self.refresh_quiet()?;
+            self.process_notice_request();
             for _ in 0..8 {
                 let Ok(pending) = self.commands.try_recv() else {
                     break;
@@ -552,8 +625,11 @@ impl State {
                 }
             }
         }
-        if !self.input_ready
-            && self.started.elapsed() >= Duration::from_secs(5)
+        if self.input.is_some()
+            && !self.input_ready
+            && self
+                .input_started_at
+                .is_some_and(|at| at.elapsed() >= Duration::from_secs(5))
             && self.stopping.is_none()
         {
             self.dirty = true;
@@ -578,8 +654,8 @@ impl State {
             }
             if let Some(audio) = &self.audio {
                 let active = self.shared.desktop_active.load(Ordering::Acquire);
-                audio.set_active(active && self.config_loaded);
-                if active {
+                audio.set_active(active && self.config_loaded && self.notice_acknowledged);
+                if active && self.notice_acknowledged {
                     audio.retry();
                 }
             }
@@ -591,6 +667,10 @@ impl State {
             EngineState::Stopping
         } else if self.fault.is_some() || self.startup_error.is_some() {
             EngineState::Failed
+        } else if !self.notice_checked {
+            EngineState::Starting
+        } else if !self.notice_acknowledged {
+            EngineState::Paused
         } else if self.pack.is_none() || !self.input_ready {
             EngineState::Starting
         } else if self.quiet.reasons().is_quiet()
@@ -629,7 +709,9 @@ impl State {
             }),
             availability: if output.is_some() {
                 Availability::Available
-            } else if self.stopping.is_some() || !self.shared.desktop_active.load(Ordering::Acquire)
+            } else if self.stopping.is_some()
+                || !self.notice_acknowledged
+                || !self.shared.desktop_active.load(Ordering::Acquire)
             {
                 Availability::Inactive
             } else if !self.config_loaded && self.startup_error.is_none() {
@@ -640,9 +722,9 @@ impl State {
                 Availability::Unavailable
             },
             manual_paused: self.quiet.reasons().manual_paused,
-            can_select: true,
-            can_enumerate: true,
-            can_retry: true,
+            can_select: self.notice_acknowledged,
+            can_enumerate: self.notice_acknowledged,
+            can_retry: self.notice_acknowledged,
         }
     }
     fn audio_reply(&self) -> Outcome {
@@ -731,6 +813,29 @@ impl State {
         if self.stopping.is_some() {
             pending.respond(failure(ErrorCode::Unavailable, "Klicky is stopping"));
             return;
+        }
+        if !self.notice_acknowledged {
+            let allow = match &command {
+                Command::Pause { paused: true } => true,
+                Command::Quiet { command } => match command {
+                    crate::quiet::control::Command::Status {}
+                    | crate::quiet::control::Command::Snooze { .. }
+                    | crate::quiet::control::Command::CancelSnooze {} => true,
+                    crate::quiet::control::Command::TogglePause {} => {
+                        !self.quiet.reasons().manual_paused
+                    }
+                },
+                _ => false,
+            };
+            if !allow {
+                let message = if self.notice_checked {
+                    "Acknowledge the Windows global keyboard input notice in the Klicky tray before enabling playback or changing settings"
+                } else {
+                    "Startup has not completed keyboard input notice verification; retry or quit Klicky"
+                };
+                pending.respond(failure(ErrorCode::Unavailable, message));
+                return;
+            }
         }
         match command {
             Command::Quiet { command } => match self.apply_quiet(&command) {
@@ -834,6 +939,9 @@ impl State {
     }
 
     fn retry(&mut self) -> Result<()> {
+        if !self.notice_acknowledged {
+            bail!("acknowledge the Windows global keyboard input notice in the Klicky tray before retrying audio");
+        }
         // Input initialization may still be pending. Recovery can load the pack
         // and reopen audio now; sync_capture waits for actual input readiness.
         if !self.input_ready
@@ -872,7 +980,9 @@ impl State {
     fn sync_capture(&mut self) {
         // Mute keeps the engine ready, but fences voices and queued presses
         // through the same generation and input epoch as Pause.
-        let enabled = self.engine_state() == EngineState::Ready && self.config.volume > 0.0;
+        let enabled = self.notice_acknowledged
+            && self.engine_state() == EngineState::Ready
+            && self.config.volume > 0.0;
         if let Some(input) = &self.input {
             if let Err(error) = input.set_enabled(enabled) {
                 self.fault = Some(format!("{error:#}"));
@@ -897,6 +1007,9 @@ impl State {
     }
 
     fn play(&mut self, press: Press) {
+        if !self.notice_acknowledged {
+            return;
+        }
         let Some(input) = &self.input else {
             return;
         };
@@ -1030,6 +1143,10 @@ impl State {
             snapshot: self.snapshot(),
             audio: self.audio_status(),
             paused: self.quiet.reasons().manual_paused,
+            notice_checked: self.notice_checked,
+            notice_required: self.notice_required,
+            notice_saving: self.notice_saving,
+            notice_error: self.notice_error.clone(),
             busy: self.active.is_some() || self.packs.as_ref().is_some_and(Worker::is_busy),
             last_error: self
                 .failure

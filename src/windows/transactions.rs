@@ -17,6 +17,7 @@ use crate::{Config, SoundPack};
 #[derive(Clone, Debug)]
 pub enum Change {
     Bootstrap,
+    AcknowledgeNotice,
     Switch(String),
     Volume(f32),
     Output(crate::audio::OutputPreference),
@@ -80,11 +81,18 @@ impl PlaybackChange {
 pub enum Prepared {
     Playback(PlaybackChange),
     Outputs(crate::audio::OutputList),
+    NoticeRequired {
+        config: Option<Config>,
+        config_error: Option<String>,
+        status: super::notice::Status,
+    },
+    NoticeAcknowledged,
 }
 
 pub enum Target {
     Settings,
     Outputs,
+    Notice,
 }
 
 pub enum Completion {
@@ -178,7 +186,11 @@ impl Worker {
                     let expired = job.ticket.is_cancelled() || Instant::now() >= job.deadline;
                     let phase = job.ticket.phase();
                     job.ticket.phase.store(2, Ordering::Release);
-                    let target = if matches!(job.change, Change::Outputs) { Target::Outputs } else { Target::Settings };
+                    let target = match job.change {
+                        Change::Outputs => Target::Outputs,
+                        Change::AcknowledgeNotice => Target::Notice,
+                        _ => Target::Settings,
+                    };
                     let completion = match result {
                         Ok(prepared) if expired => {
                             drop(prepared); // Prepared PCM is freed on its worker.
@@ -334,6 +346,19 @@ fn prepare(paths: &Paths, store: &ConfigStore, job: &Job) -> Result<Prepared> {
     };
     match &job.change {
         Change::Bootstrap => {
+            let notice = super::notice::load(paths);
+            if !notice.is_acknowledged() {
+                check()?;
+                let (config, config_error) = match store.load_read_only() {
+                    Ok((config, _)) => (Some(config), None),
+                    Err(error) => (None, Some(format!("{error:#}"))),
+                };
+                return Ok(Prepared::NoticeRequired {
+                    config,
+                    config_error,
+                    status: notice,
+                });
+            }
             let mut config = store.load()?;
             check()?;
             let mut fallback = false;
@@ -357,6 +382,12 @@ fn prepare(paths: &Paths, store: &ConfigStore, job: &Job) -> Result<Prepared> {
                 })?;
             }
             Ok(Prepared::Playback(PlaybackChange::Pack { config, pack }))
+        }
+        Change::AcknowledgeNotice => {
+            check()?;
+            job.ticket.phase.store(1, Ordering::Release);
+            super::notice::acknowledge(paths)?;
+            Ok(Prepared::NoticeAcknowledged)
         }
         Change::Switch(name) => {
             let directory = paths

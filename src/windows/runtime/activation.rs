@@ -22,6 +22,48 @@ impl State {
             && !active.ticket.is_cancelled()
             && Instant::now() < active.deadline;
         match completion {
+            Completion::Ready(Prepared::NoticeRequired {
+                config,
+                config_error,
+                status,
+            }) => {
+                self.notice_checked = true;
+                self.notice_acknowledged = false;
+                self.notice_required = true;
+                self.notice_saving = false;
+                if let Some(config) = config {
+                    self.config = config;
+                }
+                if let Some(error) = config_error {
+                    self.startup_error = Some(error);
+                }
+                self.notice_error = match status {
+                    crate::windows::notice::Status::Invalid(reason) => Some(reason),
+                    _ => None,
+                };
+            }
+            Completion::Ready(Prepared::NoticeAcknowledged) if activate => {
+                self.notice_checked = true;
+                self.notice_acknowledged = true;
+                self.notice_required = false;
+                self.notice_saving = false;
+                self.notice_error = None;
+                // Preserve manual Pause on explicitly paused launches.
+                if let Err(error) = self.ensure_input_started() {
+                    self.fault = Some(format!("{error:#}"));
+                    return;
+                }
+                if self.pack.is_none() {
+                    if let Err(error) =
+                        self.submit(Change::Bootstrap, None, Instant::now() + super::BOOT_LIMIT)
+                    {
+                        self.startup_error = Some(format!("{error:#}"));
+                    }
+                }
+            }
+            Completion::Ready(Prepared::NoticeAcknowledged) => {
+                self.notice_saving = false;
+            }
             Completion::Ready(Prepared::Outputs(outputs)) => {
                 if let Some(pending) = active.pending {
                     pending.respond(if activate {
@@ -51,6 +93,11 @@ impl State {
                 self.deferred(active.pending);
             }
             Completion::Cancelled(Target::Settings) => self.deferred(active.pending),
+            Completion::Cancelled(Target::Notice) => {
+                self.notice_saving = false;
+                self.notice_acknowledged = false;
+                self.notice_required = true;
+            }
             Completion::Cancelled(Target::Outputs) => {
                 if let Some(pending) = active.pending {
                     pending.respond(failure(ErrorCode::Timeout, "Output query expired"));
@@ -62,6 +109,13 @@ impl State {
                 error,
             } => {
                 let message = format!("{error:#}");
+                if matches!(target, Target::Notice) {
+                    self.notice_saving = false;
+                    self.notice_acknowledged = false;
+                    self.notice_required = true;
+                    self.notice_error = Some(message);
+                    return;
+                }
                 if matches!(target, Target::Settings) {
                     self.last_error = Some(message.clone());
                     if self.pack.is_none() && self.stopping.is_none() {
@@ -108,6 +162,18 @@ impl State {
             }
             self.startup_error = Some(format!("{error:#}"));
             return Err(error.to_string());
+        }
+        let newly_acknowledged = !self.notice_acknowledged;
+        self.notice_checked = true;
+        self.notice_acknowledged = true;
+        self.notice_required = false;
+        self.notice_error = None;
+        if newly_acknowledged {
+            if let Err(error) = self.ensure_input_started() {
+                let message = format!("{error:#}");
+                self.fault = Some(message.clone());
+                return Err(message);
+            }
         }
         match change {
             PlaybackChange::Pack { config, pack } => {
@@ -203,7 +269,9 @@ impl State {
             let audio = self.audio.as_ref().context("audio owner unavailable")?;
             let changed = audio.set_preference(&self.config.audio_output)?;
             audio.set_active(
-                self.config_loaded && self.shared.desktop_active.load(Ordering::Acquire),
+                self.config_loaded
+                    && self.notice_acknowledged
+                    && self.shared.desktop_active.load(Ordering::Acquire),
             );
             changed
         };

@@ -31,6 +31,21 @@ impl ConfigStore {
         self.update_inner(None::<fn(&mut Config) -> Result<()>>)
     }
 
+    /// Read configuration without creating directories, lock files or config.toml.
+    pub fn load_read_only(&self) -> Result<(Config, bool)> {
+        let data_dir = self.paths.data_dir();
+        match fs::symlink_metadata(data_dir) {
+            Ok(metadata) => files::check_metadata(&metadata, data_dir, true)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok((Config::default(), false));
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", data_dir.display()));
+            }
+        }
+        load_config(&self.paths.config_path())
+    }
+
     /// Reread and apply a patch while holding the per-user writer lock.
     /// The returned configuration is persisted, not confirmation of active playback.
     pub fn update(&self, patch: impl FnOnce(&mut Config) -> Result<()>) -> Result<Config> {
@@ -118,11 +133,20 @@ impl Drop for Temporary {
 }
 
 fn replace(path: &Path, contents: &[u8], deadline: Instant) -> Result<()> {
+    replace_file(path, contents, deadline, ".config.toml.")
+}
+
+pub(super) fn replace_file(
+    path: &Path,
+    contents: &[u8],
+    deadline: Instant,
+    prefix: &str,
+) -> Result<()> {
     let parent = path.parent().context("configuration has no parent")?;
     let mut temporary = None;
     for _ in 0..64 {
         let candidate = parent.join(format!(
-            ".config.toml.{}.{}.tmp",
+            "{prefix}{}.{}.tmp",
             std::process::id(),
             NONCE.fetch_add(1, Ordering::Relaxed)
         ));

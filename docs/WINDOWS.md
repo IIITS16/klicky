@@ -145,6 +145,22 @@ Bundled sounds resolve beside the executable, not from the current working direc
 
 Klicky initially follows the default multimedia output. You can choose a remembered output instead; Retry audio reopens the requested device. Playback pauses outside the verified active/unlocked desktop and discards obsolete input on session transitions. Input is passive Raw Input: it does not suppress keys or synthesize text. [Troubleshooting](https://github.com/Muneer320/klicky/blob/master/docs/TROUBLESHOOTING.md)
 
+## Global keyboard input notice
+
+Windows gives classic desktop apps default access to passive Raw Input without an OS permission prompt. Before registering Raw Input, Klicky requires a one-time acknowledgement stored in a separate versioned file (`input-notice.json`) beside `config.toml`:
+
+- Standalone, portable and Scoop copies store `%LOCALAPPDATA%\Klicky\input-notice.json`.
+- Microsoft Store packages store `input-notice.json` inside their redirected package-private data folder. Standalone acknowledgement is not reused for a Store installation.
+
+Upgrades from releases without `input-notice.json` (including v0.9.0) and missing, corrupt or outdated markers fail closed and require acknowledgement while preserving existing `config.toml` settings and startup registrations.
+
+- A normal interactive unacknowledged launch opens the modeless notice window (default focus is **Quit without enabling**).
+- Explicitly paused launches (`--paused`), `klicky service start` background launches and locked sessions do not steal focus or auto-open the window. They remain paused with a **Review keyboard input notice...** action and **Resume (review input notice)...** in the tray menu. Accepting the notice during an explicitly paused launch keeps manual Pause active until you choose **Resume**.
+- Choosing **Quit without enabling**, pressing `Esc`, or closing the displayed notice exits cleanly without creating `config.toml`, writing `input-notice.json`, or changing startup registrations.
+- While unacknowledged, Raw Input is not registered (`diagnostics` reports `input: null`), and IPC playback/settings mutations fail closed.
+
+See [SECURITY.md](https://github.com/Muneer320/klicky/blob/master/SECURITY.md) for the full input and privacy model.
+
 ## Diagnostics
 
 ```powershell
