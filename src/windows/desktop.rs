@@ -74,17 +74,18 @@ pub fn run_entry() -> Result<()> {
         paused: bool,
         #[arg(long, hide = true)]
         background: bool,
-        #[arg(long, hide = true, conflicts_with = "background")]
-        interactive: bool,
         #[arg(long)]
         benchmark: bool,
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
         seconds: Option<u64>,
     }
     let args = Args::parse();
-    // Treat no-argument launches (existing login shortcuts and Store StartupTask)
-    // as background so sign-in never steals focus or auto-resumes after acknowledgement.
-    let background = args.background || !args.interactive;
+    // Keep ordinary no-argument launches (portable double-click and Store main app)
+    // interactive while treating explicit --background, MSIX StartupTask activations,
+    // and legacy/new Startup-folder Klicky.lnk launches as background.
+    let background = args.background
+        || super::package::launched_as_startup_task()
+        || super::startup::launched_from_startup_shortcut();
     run(Options {
         paused: args.paused,
         background,
