@@ -959,7 +959,9 @@ impl State {
         // Input initialization may still be pending. Recovery can load the pack
         // and reopen audio now; sync_capture waits for actual input readiness.
         if !self.input_ready
-            && (self.fault.is_some() || self.input.as_ref().is_none_or(Input::has_exited))
+            && (self.fault.is_some()
+                || self.stopping.is_some()
+                || self.input.as_ref().is_some_and(Input::has_exited))
         {
             bail!("keyboard input is unavailable; quit and restart Klicky");
         }

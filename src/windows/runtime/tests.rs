@@ -573,39 +573,107 @@ fn prepare_update_works_while_unacknowledged() {
     assert!(state.input.is_none());
 }
 
+fn install_test_pack(paths: &Paths, name: &str) {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("sounds")
+        .join("cherrymx-blue-pbt");
+    let dest = paths.user_sounds_dir().join(name);
+    std::fs::create_dir_all(&dest).unwrap();
+    for file in ["config.json", "sound.ogg"] {
+        std::fs::copy(source.join(file), dest.join(file)).unwrap();
+    }
+}
+
 #[test]
 fn valid_marker_with_bootstrap_or_output_failure_preserves_recovery() {
-    let mut state = unacknowledged_state(false, crate::windows::notice::Status::Missing);
-    complete_with_active(
-        &mut state,
-        Completion::Ready(Prepared::BootstrapFailed {
-            error: "corrupt pack".into(),
-        }),
-    );
+    // 1. Valid marker + corrupt pack -> BootstrapFailed -> repair pack -> RetryAudio re-bootstraps.
+    let root = crate::windows::TestRoot::new();
+    let paths = Paths::isolated(root.0.join("bootstrap-recovery"));
+    std::fs::create_dir_all(paths.data_dir()).unwrap();
+    crate::windows::notice::acknowledge(&paths).unwrap();
+    let corrupt_dir = paths.user_sounds_dir().join("cherrymx-blue-pbt");
+    std::fs::create_dir_all(&corrupt_dir).unwrap();
+    std::fs::write(corrupt_dir.join("config.json"), b"{").unwrap();
+    std::fs::write(
+        paths.config_path(),
+        b"sound_pack = 'cherrymx-blue-pbt'\nvolume = 0.5\n",
+    )
+    .unwrap();
+
+    let (controller, wakes) = Controller::new(false).unwrap();
+    controller.set_desktop_active(true);
+    let mut state = State::new(paths.clone(), Options::default(), controller.shared, wakes);
+    state.apply_desktop();
+    let (audio, _output, _mixer) = audio::test_mixer();
+    state.audio = Some(audio);
+    let mut worker = Worker::spawn(paths.clone()).unwrap();
+    worker.submit(Change::Bootstrap, deadline()).unwrap();
+    let bootstrap_fail = wait_completion(&mut worker);
+    assert!(matches!(
+        bootstrap_fail,
+        Completion::Ready(Prepared::BootstrapFailed { .. })
+    ));
+    state.packs = Some(worker);
+    complete_with_active(&mut state, bootstrap_fail);
     assert!(state.notice_checked);
     assert!(state.notice_acknowledged);
     assert!(!state.notice_required);
-    assert_eq!(state.startup_error.as_deref(), Some("corrupt pack"));
+    assert!(state.startup_error.is_some());
     assert_eq!(state.engine_state(), EngineState::Failed);
     assert!(state.input.is_none());
-    // Recovery commands are no longer blocked behind the notice gate.
-    assert!(state.retry().is_err()); // fails for missing audio owner, not notice gate
-    assert!(!state
-        .retry()
-        .unwrap_err()
-        .to_string()
-        .contains("acknowledge"));
 
-    // Invalid persisted audio_output preference during Bootstrap also keeps recovery open.
+    // Repair the pack and recover via RetryAudio with no input owner yet.
+    install_test_pack(&paths, "cherrymx-blue-pbt");
+    let (retry_pending, retry_reply) =
+        PendingCommand::local(Command::RetryAudio {}, deadline()).unwrap();
+    state.command(retry_pending);
+    assert!(matches!(
+        retry_reply.try_recv(),
+        Ok(Outcome::Success { .. })
+    ));
+    assert!(state.recovering);
+    assert!(state.startup_error.is_none());
+    assert!(state.active.is_some());
+    let recovered = wait_completion(state.packs.as_mut().unwrap());
+    match recovered {
+        Completion::Ready(Prepared::Playback(PlaybackChange::Pack { config, .. })) => {
+            assert_eq!(config.sound_pack, "cherrymx-blue-pbt");
+        }
+        Completion::Ready(Prepared::BootstrapFailed { error }) => {
+            panic!("RetryAudio re-bootstrap failed: {error}");
+        }
+        Completion::Failed { error, .. } => {
+            panic!("RetryAudio worker failed: {error:#}");
+        }
+        Completion::Cancelled(_) => panic!("RetryAudio re-bootstrap was cancelled"),
+        Completion::Ready(_) => panic!("unexpected Prepared variant from RetryAudio"),
+    }
+    state.packs.take().unwrap().shutdown(deadline()).unwrap();
+
+    // 2. Valid marker + invalid persisted audio_output -> FollowDefault saves default,
+    //    calls retry() with no input owner, replies Ok(Outcome::Audio), and re-bootstraps.
+    let output_paths = Paths::isolated(root.0.join("output-recovery"));
+    std::fs::create_dir_all(output_paths.data_dir()).unwrap();
+    crate::windows::notice::acknowledge(&output_paths).unwrap();
+    install_test_pack(&output_paths, "cherrymx-blue-pbt");
+    std::fs::write(
+        output_paths.config_path(),
+        b"sound_pack = 'cherrymx-blue-pbt'\nvolume = 0.5\n",
+    )
+    .unwrap();
+
     let (controller, wakes) = Controller::new(false).unwrap();
     controller.set_desktop_active(true);
     let mut bad_output = State::new(
-        Paths::isolated(Default::default()),
+        output_paths.clone(),
         Options::default(),
         controller.shared,
         wakes,
     );
     bad_output.apply_desktop();
+    let (audio, _output, _mixer) = audio::test_mixer();
+    bad_output.audio = Some(audio);
+    bad_output.packs = Some(Worker::spawn(output_paths).unwrap());
     let (pending, reply) = PendingCommand::local(Command::Status {}, deadline()).unwrap();
     bad_output.active = Some(Active {
         ticket: Ticket::new(),
@@ -632,6 +700,7 @@ fn valid_marker_with_bootstrap_or_output_failure_preserves_recovery() {
     assert!(bad_output.notice_acknowledged);
     assert!(!bad_output.notice_required);
     assert!(bad_output.input.is_none());
+    assert!(bad_output.pack.is_none());
     assert!(matches!(
         reply.try_recv(),
         Ok(Outcome::Failure {
@@ -639,6 +708,65 @@ fn valid_marker_with_bootstrap_or_output_failure_preserves_recovery() {
             ..
         })
     ));
+
+    let (follow_pending, follow_reply) = PendingCommand::local(
+        Command::Audio {
+            command: crate::audio::AudioCommand::FollowDefault,
+        },
+        deadline(),
+    )
+    .unwrap();
+    bad_output.command(follow_pending);
+    let output_saved = wait_completion(bad_output.packs.as_mut().unwrap());
+    assert!(matches!(
+        output_saved,
+        Completion::Ready(Prepared::Playback(PlaybackChange::Output(_)))
+    ));
+    bad_output.complete(output_saved);
+    assert!(matches!(follow_reply.try_recv(), Ok(Outcome::Audio { .. })));
+    assert_eq!(
+        bad_output.config.audio_output,
+        crate::audio::OutputPreference::default()
+    );
+    assert!(bad_output.active.is_some());
+    let rebootstrapped = wait_completion(bad_output.packs.as_mut().unwrap());
+    assert!(matches!(
+        rebootstrapped,
+        Completion::Ready(Prepared::Playback(PlaybackChange::Pack { config, .. }))
+            if config.sound_pack == "cherrymx-blue-pbt"
+    ));
+    bad_output
+        .packs
+        .take()
+        .unwrap()
+        .shutdown(deadline())
+        .unwrap();
+
+    // 3. Safety guards stay intact: unacknowledged, permanent fault, and stopping fail closed.
+    let mut unacked = unacknowledged_state(false, crate::windows::notice::Status::Missing);
+    assert!(unacked
+        .retry()
+        .unwrap_err()
+        .to_string()
+        .contains("acknowledge"));
+
+    let mut faulted = self::state();
+    faulted.input_ready = false;
+    faulted.fault = Some("raw input failed".into());
+    assert!(faulted
+        .retry()
+        .unwrap_err()
+        .to_string()
+        .contains("keyboard input is unavailable"));
+
+    let mut stopping = self::state();
+    stopping.input_ready = false;
+    stopping.begin_stop();
+    assert!(stopping
+        .retry()
+        .unwrap_err()
+        .to_string()
+        .contains("keyboard input is unavailable"));
 }
 
 #[test]
