@@ -418,7 +418,9 @@ fn request_cancel(state: &RefCell<DialogState>) {
             let _ = EnableWindow(guard.enable_hwnd, false);
         }
     }
-    guard.closed = true;
+    if !guard.saving {
+        guard.closed = true;
+    }
     guard.controller.request_stop();
 }
 
