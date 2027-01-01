@@ -825,6 +825,9 @@ impl State {
                         !self.quiet.reasons().manual_paused
                     }
                 },
+                Command::Audio {
+                    command: crate::audio::AudioCommand::Status,
+                } => true,
                 _ => false,
             };
             if !allow {
