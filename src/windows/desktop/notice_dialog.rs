@@ -4,10 +4,10 @@ use std::cell::RefCell;
 use ::windows::core::{w, PCWSTR};
 use ::windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use ::windows::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, DeleteObject, GetDC, GetDeviceCaps, GetStockObject, GetSysColor,
-    GetSysColorBrush, ReleaseDC, SelectObject, SetBkMode, SetTextColor, UpdateWindow,
-    COLOR_BTNFACE, COLOR_WINDOWTEXT, DEFAULT_GUI_FONT, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ,
-    LOGFONTW, LOGPIXELSY, TRANSPARENT,
+    CreateFontIndirectW, DeleteObject, GetDC, GetDeviceCaps, GetMonitorInfoW, GetStockObject,
+    GetSysColor, GetSysColorBrush, MonitorFromWindow, ReleaseDC, SetBkMode, SetTextColor,
+    UpdateWindow, COLOR_BTNFACE, COLOR_WINDOWTEXT, DEFAULT_GUI_FONT, FW_SEMIBOLD, HBRUSH, HDC,
+    HFONT, HGDIOBJ, LOGFONTW, LOGPIXELSY, MONITORINFO, MONITOR_DEFAULTTONEAREST, TRANSPARENT,
 };
 use ::windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use ::windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
@@ -25,23 +25,34 @@ const ID_SECURITY_POLICY: i32 = 1001;
 const ID_PRIVACY_POLICY: i32 = 1002;
 const ID_ENABLE: i32 = 1003;
 const ID_CANCEL: i32 = IDCANCEL.0;
-// winuser.h static-control style flags (omitted from enabled windows-rs feature set).
+
+// winuser.h control style flags omitted from enabled windows-rs features.
 const SS_LEFT_STYLE: u32 = 0x0000_0000;
 const SS_NOPREFIX_STYLE: u32 = 0x0000_0080;
+const ES_MULTILINE_STYLE: u32 = 0x0004;
+const ES_AUTOVSCROLL_STYLE: u32 = 0x0040;
+const ES_READONLY_STYLE: u32 = 0x0800;
+const EM_SETSEL_MSG: u32 = 0x00B1;
+const EM_SETMARGINS_MSG: u32 = 0x00D3;
+const EC_LEFT_RIGHT_MARGIN: usize = 0x0003;
+const WM_DPICHANGED_MSG: u32 = 0x02E0;
 
 pub(super) const NOTICE_HEADING: &str = "Global keyboard input notice";
 pub(super) const NOTICE_BODY: &str = concat!(
     "Windows gives classic desktop apps default access to passive Raw Input ",
     "without showing an OS permission prompt. Klicky displays this one-time ",
-    "notice before enabling keyboard listening.\r\n\r\n",
+    "notice before enabling global keyboard listening for sound playback.\r\n\r\n",
     "How Klicky uses keyboard input:\r\n",
-    "- Uses passive Raw Input in your interactive user session (no administrator ",
+    "- Uses passive Raw Input to detect physical key-down events solely for ",
+    "sound playback, inside your interactive user session (no administrator ",
     "elevation, no kernel driver, and it does not block or change your typing).\r\n",
     "- Global key-down events are inherently sensitive, including while typing ",
     "passwords or other sensitive text. Klicky discards key events immediately ",
     "after selecting a sound.\r\n",
-    "- Capture stays disabled while your desktop is locked, disconnected, ",
-    "suspended, or paused.\r\n\r\n",
+    "- Before acknowledgement, Raw Input is not registered at all. After ",
+    "acknowledgement, Raw Input stays registered while Klicky runs, and ",
+    "playback is gated off (events are discarded and no sound plays) while ",
+    "your desktop is locked, disconnected, suspended, or paused.\r\n\r\n",
     "Privacy and network behavior:\r\n",
     "- Normal playback stores no typed text, logs no key names, does not access ",
     "the microphone, and makes no network requests.\r\n",
@@ -52,32 +63,53 @@ pub(super) const NOTICE_BODY: &str = concat!(
     "Windows EXE/ZIP downloads are unsigned."
 );
 
-struct DialogState {
-    controller: Controller,
-    status_hwnd: HWND,
-    enable_hwnd: HWND,
-    cancel_hwnd: HWND,
-    paused_launch: bool,
-    saving: bool,
-    error: Option<String>,
-    body_font: Option<HFONT>,
-    heading_font: Option<HFONT>,
-    closed: bool,
-}
-
-impl Drop for DialogState {
+struct OwnedFont(HFONT);
+impl Drop for OwnedFont {
     fn drop(&mut self) {
-        if let Some(font) = self.body_font.take() {
+        if !self.0.is_invalid() {
             unsafe {
-                let _ = DeleteObject(HGDIOBJ(font.0));
-            }
-        }
-        if let Some(font) = self.heading_font.take() {
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(font.0));
+                let _ = DeleteObject(HGDIOBJ(self.0 .0));
             }
         }
     }
+}
+
+struct OwnedHwnd(HWND);
+impl OwnedHwnd {
+    fn release(mut self) -> HWND {
+        let hwnd = self.0;
+        self.0 = HWND::default();
+        hwnd
+    }
+}
+impl Drop for OwnedHwnd {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && unsafe { IsWindow(Some(self.0)) }.as_bool() {
+            unsafe {
+                SetWindowLongPtrW(self.0, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+}
+
+struct DialogState {
+    controller: Controller,
+    heading_hwnd: HWND,
+    body_hwnd: HWND,
+    status_hwnd: HWND,
+    security_hwnd: HWND,
+    privacy_hwnd: HWND,
+    enable_hwnd: HWND,
+    cancel_hwnd: HWND,
+    stay_paused: bool,
+    saving: bool,
+    cancelling: bool,
+    error: Option<String>,
+    dpi: i32,
+    body_font: Option<OwnedFont>,
+    heading_font: Option<OwnedFont>,
+    closed: bool,
 }
 
 pub(super) struct NoticeDialog {
@@ -88,7 +120,7 @@ pub(super) struct NoticeDialog {
 impl NoticeDialog {
     pub fn show(
         controller: Controller,
-        paused_launch: bool,
+        stay_paused: bool,
         saving: bool,
         error: Option<String>,
     ) -> Result<Self> {
@@ -109,203 +141,100 @@ impl NoticeDialog {
         }
 
         let dpi = primary_dpi();
-        let width = scale(640, dpi);
-        let margin = scale(20, dpi);
-        let content_width = width - margin * 2;
-        let heading_h = scale(28, dpi);
-        let body_h = scale(290, dpi);
-        let status_h = scale(52, dpi);
-        let link_h = scale(30, dpi);
-        let action_h = scale(34, dpi);
-        let gap = scale(12, dpi);
-        let client_h = margin
-            + heading_h
-            + gap
-            + body_h
-            + gap
-            + status_h
-            + gap
-            + link_h
-            + gap
-            + action_h
-            + margin;
-
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: width,
-            bottom: client_h,
-        };
-        unsafe {
-            AdjustWindowRectEx(&mut rect, style, false, WINDOW_EX_STYLE::default())?;
-        }
-        let win_w = rect.right - rect.left;
-        let win_h = rect.bottom - rect.top;
-        let (x, y) = centered_origin(win_w, win_h);
-
         let title = wide("Klicky - Global Keyboard Input Notice");
-        let hwnd = unsafe {
+        // Wrap parent HWND and fonts in RAII guards immediately so any child-control
+        // failure cleans up every allocated window and GDI handle.
+        let hwnd_guard = OwnedHwnd(unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 CLASS_NAME,
                 PCWSTR(title.as_ptr()),
                 style,
-                x,
-                y,
-                win_w,
-                win_h,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                scale(640, dpi),
+                scale(540, dpi),
                 None,
                 None,
                 Some(instance),
                 None,
             )?
-        };
+        });
+        let hwnd = hwnd_guard.0;
 
         let (heading_font, body_font) = create_fonts(dpi);
         let gui_font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
-        let use_body = body_font.map_or(gui_font, |f| HGDIOBJ(f.0));
-        let use_heading = heading_font.map_or(use_body, |f| HGDIOBJ(f.0));
+        let use_body = body_font.as_ref().map_or(gui_font, |f| HGDIOBJ(f.0 .0));
+        let use_heading = heading_font.as_ref().map_or(use_body, |f| HGDIOBJ(f.0 .0));
 
-        let heading = create_child(
+        let heading_hwnd = create_child(
             hwnd,
             instance,
             w!("STATIC"),
             NOTICE_HEADING,
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT_STYLE | SS_NOPREFIX_STYLE),
-            margin,
-            margin,
-            content_width,
-            heading_h,
             0,
             use_heading,
         )?;
-        let _ = heading;
-
-        let body_y = margin + heading_h + gap;
-        let body = create_child(
+        let edit_flags = WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WS_VSCROLL
+            | WS_BORDER
+            | WINDOW_STYLE(ES_MULTILINE_STYLE | ES_AUTOVSCROLL_STYLE | ES_READONLY_STYLE);
+        let body_hwnd = create_child(
             hwnd,
             instance,
-            w!("STATIC"),
+            w!("EDIT"),
             NOTICE_BODY,
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT_STYLE | SS_NOPREFIX_STYLE),
-            margin,
-            body_y,
-            content_width,
-            body_h,
+            edit_flags,
             0,
             use_body,
         )?;
-        let _ = body;
+        clear_selection(body_hwnd);
 
-        // Recompute body height dynamically from measured wrapped text so high DPI
-        // or large system fonts never clip lines.
-        let measured_body_h =
-            measure_wrapped_height(hwnd, use_body, NOTICE_BODY, content_width, body_h);
-        let (status_y, link_y, action_y, final_client_h) = if measured_body_h > body_h {
-            let status_y = body_y + measured_body_h + gap;
-            let link_y = status_y + status_h + gap;
-            let action_y = link_y + link_h + gap;
-            let final_h = action_y + action_h + margin;
-            unsafe {
-                let _ = SetWindowPos(
-                    body,
-                    None,
-                    margin,
-                    body_y,
-                    content_width,
-                    measured_body_h,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
-            (status_y, link_y, action_y, final_h)
-        } else {
-            let status_y = body_y + body_h + gap;
-            let link_y = status_y + status_h + gap;
-            let action_y = link_y + link_h + gap;
-            (status_y, link_y, action_y, client_h)
-        };
-
-        if final_client_h != client_h {
-            let mut resized = RECT {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: final_client_h,
-            };
-            if unsafe { AdjustWindowRectEx(&mut resized, style, false, WINDOW_EX_STYLE::default()) }
-                .is_ok()
-            {
-                let rw = resized.right - resized.left;
-                let rh = resized.bottom - resized.top;
-                let (rx, ry) = centered_origin(rw, rh);
-                unsafe {
-                    let _ = SetWindowPos(hwnd, None, rx, ry, rw, rh, SWP_NOZORDER | SWP_NOACTIVATE);
-                }
-            }
-        }
-
+        let initial_status = status_text(stay_paused, saving, false, error.as_deref());
+        let status_flags = WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WS_VSCROLL
+            | WINDOW_STYLE(ES_MULTILINE_STYLE | ES_AUTOVSCROLL_STYLE | ES_READONLY_STYLE);
         let status_hwnd = create_child(
             hwnd,
             instance,
-            w!("STATIC"),
-            &status_text(paused_launch, saving, error.as_deref()),
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT_STYLE | SS_NOPREFIX_STYLE),
-            margin,
-            status_y,
-            content_width,
-            status_h,
+            w!("EDIT"),
+            &initial_status,
+            status_flags,
             0,
             use_body,
         )?;
+        clear_selection(status_hwnd);
 
-        let link_w = scale(180, dpi);
-        create_child(
+        let security_hwnd = create_child(
             hwnd,
             instance,
             w!("BUTTON"),
             "Open &Security Policy",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            margin,
-            link_y,
-            link_w,
-            link_h,
             ID_SECURITY_POLICY,
             use_body,
         )?;
-        create_child(
+        let privacy_hwnd = create_child(
             hwnd,
             instance,
             w!("BUTTON"),
             "Open &Privacy Policy",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            margin + link_w + scale(10, dpi),
-            link_y,
-            link_w,
-            link_h,
             ID_PRIVACY_POLICY,
             use_body,
         )?;
-
-        let enable_label = if paused_launch {
-            "&Acknowledge (stay paused)"
-        } else {
-            "&Enable keyboard sounds"
-        };
-        let enable_w = scale(220, dpi);
-        let cancel_w = scale(190, dpi);
-        let cancel_x = width - margin - cancel_w;
-        let enable_x = cancel_x - scale(10, dpi) - enable_w;
         let enable_hwnd = create_child(
             hwnd,
             instance,
             w!("BUTTON"),
-            enable_label,
+            enable_button_label(stay_paused),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            enable_x,
-            action_y,
-            enable_w,
-            action_h,
             ID_ENABLE,
             use_body,
         )?;
@@ -315,10 +244,6 @@ impl NoticeDialog {
             w!("BUTTON"),
             "&Quit without enabling",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-            cancel_x,
-            action_y,
-            cancel_w,
-            action_h,
             ID_CANCEL,
             use_body,
         )?;
@@ -330,16 +255,40 @@ impl NoticeDialog {
 
         let state = Box::new(RefCell::new(DialogState {
             controller,
+            heading_hwnd,
+            body_hwnd,
             status_hwnd,
+            security_hwnd,
+            privacy_hwnd,
             enable_hwnd,
             cancel_hwnd,
-            paused_launch,
+            stay_paused,
             saving,
+            cancelling: false,
             error,
+            dpi,
             body_font,
             heading_font,
             closed: false,
         }));
+
+        {
+            let guard = state.borrow();
+            let (win_w, win_h, x, y) = compute_window_rect(hwnd, style, dpi, None);
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    x,
+                    y,
+                    win_w,
+                    win_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            layout_controls(hwnd, &guard, dpi);
+        }
+
         unsafe {
             SetWindowLongPtrW(
                 hwnd,
@@ -353,7 +302,10 @@ impl NoticeDialog {
             let _ = SetFocus(Some(cancel_hwnd));
         }
 
-        Ok(Self { hwnd, state })
+        Ok(Self {
+            hwnd: hwnd_guard.release(),
+            state,
+        })
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -373,21 +325,31 @@ impl NoticeDialog {
         }
     }
 
-    pub fn update(&self, saving: bool, error: Option<String>) {
+    pub fn update(&self, stay_paused: bool, saving: bool, error: Option<String>) {
         let mut state = self.state.borrow_mut();
-        if state.saving == saving && state.error == error {
+        if state.stay_paused == stay_paused && state.saving == saving && state.error == error {
             return;
         }
+        let pause_changed = state.stay_paused != stay_paused;
+        state.stay_paused = stay_paused;
         state.saving = saving;
         state.error = error;
+        if pause_changed {
+            let label = wide(enable_button_label(stay_paused));
+            unsafe {
+                let _ = SetWindowTextW(state.enable_hwnd, PCWSTR(label.as_ptr()));
+            }
+        }
         let text = wide(&status_text(
-            state.paused_launch,
+            state.stay_paused,
             state.saving,
+            state.cancelling,
             state.error.as_deref(),
         ));
         unsafe {
             let _ = SetWindowTextW(state.status_hwnd, PCWSTR(text.as_ptr()));
-            let _ = EnableWindow(state.enable_hwnd, !state.saving);
+            clear_selection(state.status_hwnd);
+            let _ = EnableWindow(state.enable_hwnd, !state.saving && !state.cancelling);
             if !state.saving && state.error.is_some() {
                 let _ = SetFocus(Some(state.cancel_hwnd));
             }
@@ -406,15 +368,26 @@ impl Drop for NoticeDialog {
     }
 }
 
-fn status_text(paused_launch: bool, saving: bool, error: Option<&str>) -> String {
+fn enable_button_label(stay_paused: bool) -> &'static str {
+    if stay_paused {
+        "&Acknowledge (stay paused)"
+    } else {
+        "&Enable keyboard sounds"
+    }
+}
+
+fn status_text(stay_paused: bool, saving: bool, cancelling: bool, error: Option<&str>) -> String {
+    if cancelling {
+        return "Cancelling and shutting down...".to_owned();
+    }
     if saving {
         return "Saving acknowledgement...".to_owned();
     }
     if let Some(error) = error {
         return format!("Could not proceed: {error}");
     }
-    if paused_launch {
-        return "Klicky was started paused. Acknowledging saves your consent and keeps playback paused until you choose Resume."
+    if stay_paused {
+        return "Klicky started paused or in the background. Acknowledging saves your consent and keeps playback paused until you choose Resume."
             .to_owned();
     }
     "Raw Input remains unregistered until you enable keyboard sounds.".to_owned()
@@ -432,6 +405,21 @@ fn open_policy(url: &str) -> Result<()> {
     };
     unsafe { ShellExecuteExW(&mut launch) }?;
     Ok(())
+}
+
+fn request_cancel(state: &RefCell<DialogState>) {
+    let mut guard = state.borrow_mut();
+    if guard.saving {
+        guard.cancelling = true;
+        let text = wide(&status_text(guard.stay_paused, true, true, None));
+        unsafe {
+            let _ = SetWindowTextW(guard.status_hwnd, PCWSTR(text.as_ptr()));
+            clear_selection(guard.status_hwnd);
+            let _ = EnableWindow(guard.enable_hwnd, false);
+        }
+    }
+    guard.closed = true;
+    guard.controller.request_stop();
 }
 
 unsafe extern "system" fn notice_proc(
@@ -453,10 +441,47 @@ unsafe extern "system" fn notice_proc(
             let brush: HBRUSH = GetSysColorBrush(COLOR_BTNFACE);
             return LRESULT(brush.0 as isize);
         }
-        WM_CLOSE => {
+        WM_DPICHANGED_MSG => {
+            let new_dpi = (wparam.0 & 0xffff) as i32;
+            let suggested = *(lparam.0 as *const RECT);
+            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
             let mut guard = state.borrow_mut();
-            guard.closed = true;
-            guard.controller.request_stop();
+            if new_dpi > 0 && new_dpi != guard.dpi {
+                guard.dpi = new_dpi;
+                let (heading_font, body_font) = create_fonts(new_dpi);
+                let gui_font = GetStockObject(DEFAULT_GUI_FONT);
+                let use_body = body_font.as_ref().map_or(gui_font, |f| HGDIOBJ(f.0 .0));
+                let use_heading = heading_font.as_ref().map_or(use_body, |f| HGDIOBJ(f.0 .0));
+                apply_font(guard.heading_hwnd, use_heading);
+                for control in [
+                    guard.body_hwnd,
+                    guard.status_hwnd,
+                    guard.security_hwnd,
+                    guard.privacy_hwnd,
+                    guard.enable_hwnd,
+                    guard.cancel_hwnd,
+                ] {
+                    apply_font(control, use_body);
+                }
+                guard.heading_font = heading_font;
+                guard.body_font = body_font;
+                let (win_w, win_h, x, y) =
+                    compute_window_rect(hwnd, style, new_dpi, Some(suggested));
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    x,
+                    y,
+                    win_w,
+                    win_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                layout_controls(hwnd, &guard, new_dpi);
+            }
+            return LRESULT(0);
+        }
+        WM_CLOSE => {
+            request_cancel(state);
             return LRESULT(0);
         }
         WM_COMMAND => {
@@ -484,20 +509,19 @@ unsafe extern "system" fn notice_proc(
                     }
                     ID_ENABLE => {
                         let mut guard = state.borrow_mut();
-                        if !guard.saving {
+                        if !guard.saving && !guard.cancelling {
                             guard.saving = true;
                             guard.error = None;
                             let text = wide("Saving acknowledgement...");
                             let _ = SetWindowTextW(guard.status_hwnd, PCWSTR(text.as_ptr()));
+                            clear_selection(guard.status_hwnd);
                             let _ = EnableWindow(guard.enable_hwnd, false);
                             guard.controller.request_notice_acknowledge();
                         }
                         return LRESULT(0);
                     }
                     ID_CANCEL => {
-                        let mut guard = state.borrow_mut();
-                        guard.closed = true;
-                        guard.controller.request_stop();
+                        request_cancel(state);
                         return LRESULT(0);
                     }
                     _ => (),
@@ -513,25 +537,38 @@ unsafe extern "system" fn notice_proc(
     DefWindowProcW(hwnd, message, wparam, lparam)
 }
 
+fn apply_font(hwnd: HWND, font: HGDIOBJ) {
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_SETFONT,
+            Some(WPARAM(font.0 as usize)),
+            Some(LPARAM(1)),
+        );
+    }
+}
+
+fn clear_selection(hwnd: HWND) {
+    unsafe {
+        SendMessageW(hwnd, EM_SETSEL_MSG, Some(WPARAM(0)), Some(LPARAM(0)));
+    }
+}
+
 fn set_local_status(state: &RefCell<DialogState>, message: &str) {
     let guard = state.borrow();
     let text = wide(message);
     unsafe {
         let _ = SetWindowTextW(guard.status_hwnd, PCWSTR(text.as_ptr()));
+        clear_selection(guard.status_hwnd);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn create_child(
     parent: HWND,
     instance: HINSTANCE,
     class: PCWSTR,
     text: &str,
     style: WINDOW_STYLE,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
     id: i32,
     font: HGDIOBJ,
 ) -> Result<HWND> {
@@ -542,25 +579,155 @@ fn create_child(
             class,
             PCWSTR(text.as_ptr()),
             style,
-            x,
-            y,
-            width,
-            height,
+            0,
+            0,
+            10,
+            10,
             Some(parent),
             Some(HMENU(id as isize as *mut _)),
             Some(instance),
             None,
         )?
     };
+    apply_font(child, font);
+    Ok(child)
+}
+
+fn compute_window_rect(
+    hwnd: HWND,
+    style: WINDOW_STYLE,
+    dpi: i32,
+    suggested: Option<RECT>,
+) -> (i32, i32, i32, i32) {
+    let work = monitor_work_area(hwnd);
+    let work_w = (work.right - work.left - scale(24, dpi)).max(scale(360, dpi));
+    let work_h = (work.bottom - work.top - scale(24, dpi)).max(scale(320, dpi));
+    let desired_client_w = scale(660, dpi);
+    let desired_client_h = scale(570, dpi);
+    let mut frame = RECT {
+        left: 0,
+        top: 0,
+        right: desired_client_w,
+        bottom: desired_client_h,
+    };
+    let (win_w, win_h) =
+        if unsafe { AdjustWindowRectEx(&mut frame, style, false, WINDOW_EX_STYLE::default()) }
+            .is_ok()
+        {
+            (
+                (frame.right - frame.left).min(work_w),
+                (frame.bottom - frame.top).min(work_h),
+            )
+        } else {
+            (desired_client_w.min(work_w), desired_client_h.min(work_h))
+        };
+    let (x, y) = if let Some(s) = suggested {
+        (
+            s.left.clamp(work.left, (work.right - win_w).max(work.left)),
+            s.top.clamp(work.top, (work.bottom - win_h).max(work.top)),
+        )
+    } else {
+        (
+            work.left + ((work.right - work.left - win_w) / 2).max(0),
+            work.top + ((work.bottom - work.top - win_h) / 2).max(0),
+        )
+    };
+    (win_w, win_h, x, y)
+}
+
+fn layout_controls(hwnd: HWND, state: &DialogState, dpi: i32) {
+    let mut client = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
+        return;
+    }
+    let width = client.right - client.left;
+    let height = client.bottom - client.top;
+    let margin = scale(18, dpi);
+    let gap = scale(10, dpi);
+    let content_w = (width - margin * 2).max(scale(200, dpi));
+    let heading_h = scale(28, dpi);
+    let status_h = scale(62, dpi).min((height / 5).max(scale(44, dpi)));
+    let link_h = scale(30, dpi);
+    let action_h = scale(34, dpi);
+    let fixed_h =
+        margin + heading_h + gap + gap + status_h + gap + link_h + gap + action_h + margin;
+    let body_h = (height - fixed_h).max(scale(80, dpi));
+    let hpad = (scale(6, dpi) as usize) & 0xffff;
+    let margins = hpad | (hpad << 16);
     unsafe {
         SendMessageW(
-            child,
-            WM_SETFONT,
-            Some(WPARAM(font.0 as usize)),
-            Some(LPARAM(1)),
+            state.body_hwnd,
+            EM_SETMARGINS_MSG,
+            Some(WPARAM(EC_LEFT_RIGHT_MARGIN)),
+            Some(LPARAM(margins as isize)),
         );
     }
-    Ok(child)
+
+    let heading_y = margin;
+    let body_y = heading_y + heading_h + gap;
+    let status_y = body_y + body_h + gap;
+    let link_y = status_y + status_h + gap;
+    let action_y = link_y + link_h + gap;
+
+    let link_w = scale(180, dpi).min((content_w - gap) / 2);
+    let enable_w = scale(220, dpi).min((content_w - gap) * 54 / 100);
+    let cancel_w = scale(190, dpi).min(content_w - gap - enable_w);
+    let cancel_x = width - margin - cancel_w;
+    let enable_x = cancel_x - gap - enable_w;
+
+    for (control, x, y, w, h) in [
+        (state.heading_hwnd, margin, heading_y, content_w, heading_h),
+        (state.body_hwnd, margin, body_y, content_w, body_h),
+        (state.status_hwnd, margin, status_y, content_w, status_h),
+        (state.security_hwnd, margin, link_y, link_w, link_h),
+        (
+            state.privacy_hwnd,
+            margin + link_w + gap,
+            link_y,
+            link_w,
+            link_h,
+        ),
+        (state.enable_hwnd, enable_x, action_y, enable_w, action_h),
+        (state.cancel_hwnd, cancel_x, action_y, cancel_w, action_h),
+    ] {
+        unsafe {
+            let _ = SetWindowPos(control, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
+fn monitor_work_area(hwnd: HWND) -> RECT {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !monitor.is_invalid() {
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return info.rcWork;
+            }
+        }
+    }
+    let mut work = RECT::default();
+    if unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&mut work as *mut RECT).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok()
+    {
+        return work;
+    }
+    RECT {
+        left: 0,
+        top: 0,
+        right: 1280,
+        bottom: 720,
+    }
 }
 
 fn primary_dpi() -> i32 {
@@ -583,26 +750,7 @@ fn scale(px: i32, dpi: i32) -> i32 {
     (px * dpi + 48) / 96
 }
 
-fn centered_origin(width: i32, height: i32) -> (i32, i32) {
-    let mut work = RECT::default();
-    let ok = unsafe {
-        SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some((&mut work as *mut RECT).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    }
-    .is_ok();
-    if !ok {
-        return (CW_USEDEFAULT, CW_USEDEFAULT);
-    }
-    let x = work.left + ((work.right - work.left - width) / 2).max(0);
-    let y = work.top + ((work.bottom - work.top - height) / 2).max(0);
-    (x, y)
-}
-
-fn create_fonts(dpi: i32) -> (Option<HFONT>, Option<HFONT>) {
+fn create_fonts(dpi: i32) -> (Option<OwnedFont>, Option<OwnedFont>) {
     let mut metrics = NONCLIENTMETRICSW {
         cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
         ..Default::default()
@@ -620,8 +768,6 @@ fn create_fonts(dpi: i32) -> (Option<HFONT>, Option<HFONT>) {
         return (None, None);
     }
     let mut body = metrics.lfMessageFont;
-    // lfMessageFont from SPI_GETNONCLIENTMETRICS is sized for 96 DPI or system DPI;
-    // keep its height at least 12px scaled to the current DC DPI.
     let min_height = -scale(12, dpi);
     if body.lfHeight > min_height && body.lfHeight < 0 {
         body.lfHeight = min_height;
@@ -637,40 +783,9 @@ fn create_fonts(dpi: i32) -> (Option<HFONT>, Option<HFONT>) {
         let heading_font = CreateFontIndirectW(&heading);
         let body_font = CreateFontIndirectW(&body);
         (
-            (!heading_font.is_invalid()).then_some(heading_font),
-            (!body_font.is_invalid()).then_some(body_font),
+            (!heading_font.is_invalid()).then_some(OwnedFont(heading_font)),
+            (!body_font.is_invalid()).then_some(OwnedFont(body_font)),
         )
-    }
-}
-
-fn measure_wrapped_height(hwnd: HWND, font: HGDIOBJ, text: &str, width: i32, fallback: i32) -> i32 {
-    use ::windows::Win32::Graphics::Gdi::{DrawTextW, DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK};
-    unsafe {
-        let dc = GetDC(Some(hwnd));
-        if dc.is_invalid() {
-            return fallback;
-        }
-        let previous = SelectObject(dc, font);
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: width,
-            bottom: 0,
-        };
-        let mut units: Vec<u16> = text.encode_utf16().collect();
-        let height = DrawTextW(
-            dc,
-            &mut units,
-            &mut rect,
-            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
-        );
-        SelectObject(dc, previous);
-        let _ = ReleaseDC(Some(hwnd), dc);
-        if height > 0 {
-            (rect.bottom - rect.top).max(fallback)
-        } else {
-            fallback
-        }
     }
 }
 
@@ -682,11 +797,11 @@ mod tests {
     fn privacy_wording_matches_security_model_and_has_no_false_claims() {
         let text = NOTICE_BODY.to_lowercase();
         assert!(text.contains("raw input"));
-        assert!(
-            text.contains("no os permission prompt")
-                || text.contains("without showing an os permission prompt")
-        );
+        assert!(text.contains("without showing an os permission prompt"));
+        assert!(text.contains("solely for sound playback"));
         assert!(text.contains("passwords"));
+        assert!(text.contains("before acknowledgement, raw input is not registered"));
+        assert!(text.contains("playback is gated off"));
         assert!(text.contains("no typed text"));
         assert!(text.contains("no key names"));
         assert!(text.contains("microphone"));
@@ -698,13 +813,11 @@ mod tests {
     }
 
     #[test]
-    fn status_text_explains_paused_launch_and_saving_and_errors() {
-        assert!(
-            status_text(true, false, None).contains("remains paused")
-                || status_text(true, false, None).contains("keeps playback paused")
-        );
-        assert!(status_text(false, false, None).contains("unregistered"));
-        assert!(status_text(true, true, None).contains("Saving"));
-        assert!(status_text(false, false, Some("disk full")).contains("disk full"));
+    fn status_text_explains_paused_launch_saving_cancelling_and_errors() {
+        assert!(status_text(true, false, false, None).contains("keeps playback paused"));
+        assert!(status_text(false, false, false, None).contains("unregistered"));
+        assert!(status_text(true, true, false, None).contains("Saving"));
+        assert!(status_text(true, true, true, None).contains("Cancelling"));
+        assert!(status_text(false, false, false, Some("disk full")).contains("disk full"));
     }
 }

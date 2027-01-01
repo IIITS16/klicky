@@ -103,7 +103,10 @@ fn build(snapshot: Snapshot) -> Result<Built> {
         },
     );
     let status_line = if view.notice_required {
-        "Klicky: Input notice required (Paused)".to_owned()
+        format!(
+            "Klicky: Input notice required ({})",
+            label(view.snapshot.state)
+        )
     } else {
         format!("Klicky: {}", label(view.snapshot.state))
     };
@@ -854,5 +857,18 @@ mod tests {
                 "menu item {id} enabled state mismatch: {state:#x}"
             );
         }
+    }
+
+    #[test]
+    fn unacknowledged_failed_startup_shows_failed_not_paused() {
+        let mut snapshot = base_snapshot();
+        snapshot.view.snapshot.state = EngineState::Failed;
+        snapshot.view.notice_checked = true;
+        snapshot.view.notice_required = true;
+        let built = build(snapshot).expect("build failed unacknowledged menu");
+        let items = read_menu_items(built.menu.0);
+        assert!(items
+            .iter()
+            .any(|s| s == "Klicky: Input notice required (Failed)"));
     }
 }

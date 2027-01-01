@@ -154,10 +154,11 @@ Windows gives classic desktop apps default access to passive Raw Input without a
 
 Upgrades from releases without `input-notice.json` (including v0.9.0) and missing, corrupt or outdated markers fail closed and require acknowledgement while preserving existing `config.toml` settings and startup registrations.
 
-- A normal interactive unacknowledged launch opens the modeless notice window (default focus is **Quit without enabling**).
-- Explicitly paused launches (`--paused`), `klicky service start` background launches and locked sessions do not steal focus or auto-open the window. They remain paused with a **Review keyboard input notice...** action and **Resume (review input notice)...** in the tray menu. Accepting the notice during an explicitly paused launch keeps manual Pause active until you choose **Resume**.
-- Choosing **Quit without enabling**, pressing `Esc`, or closing the displayed notice exits cleanly without creating `config.toml`, writing `input-notice.json`, or changing startup registrations.
-- While unacknowledged, Raw Input is not registered (`diagnostics` reports `input: null`), and IPC playback/settings mutations fail closed.
+- An explicit interactive launch (`klicky start` on an unlocked desktop) opens the modeless notice window (default focus is **Quit without enabling**).
+- No-argument `klicky-desktop.exe` launches (including existing login shortcuts and the Microsoft Store startup task), explicitly paused launches (`--paused`), `klicky service start` (`--background`), and locked sessions stay paused without stealing focus or auto-opening the window. They expose **Review keyboard input notice...** and **Resume (review input notice)...** in the tray menu, and accepting the notice keeps manual Pause active until you choose **Resume**.
+- Choosing **Quit without enabling**, pressing `Esc`, or closing the displayed notice cancels any in-flight save before commit when possible and exits cleanly without creating `config.toml` or changing startup registrations. If a durable write already completed before shutdown finished, Klicky reports that explicitly while keeping Raw Input disabled for that session.
+- Before acknowledgement, Raw Input is not registered (`diagnostics` reports `input: null`). Read-only status queries (`klicky status`, `klicky audio status`, `klicky quiet status`, `klicky diagnostics`) stay responsive while playback/settings mutations fail closed. After acknowledgement, Raw Input stays registered while Klicky runs, and playback is gated off (events are discarded) when locked, disconnected, suspended, or paused.
+- If the marker is valid but startup fails (for example due to a corrupt pack or invalid output preference), Klicky preserves recovery controls (`Switch`, `Retry audio`, `Follow system default`) instead of locking you behind the notice gate.
 
 See [SECURITY.md](https://github.com/Muneer320/klicky/blob/master/SECURITY.md) for the full input and privacy model.
 

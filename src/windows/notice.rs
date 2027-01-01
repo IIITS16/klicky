@@ -102,21 +102,63 @@ fn load_file(path: &Path) -> Result<Status> {
     Ok(Status::Acknowledged)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Committed,
+    CancelledBeforeCommit,
+    CommittedDuringCancel,
+}
+
 /// Durably record acknowledgement using the same lock and atomic replace guards as config.toml.
+#[cfg(test)]
 pub fn acknowledge(paths: &Paths) -> Result<()> {
+    match acknowledge_cancellable(paths, &|| false)? {
+        SaveOutcome::Committed => Ok(()),
+        SaveOutcome::CancelledBeforeCommit | SaveOutcome::CommittedDuringCancel => {
+            bail!("keyboard input notice save cancelled")
+        }
+    }
+}
+
+/// Cancellation-aware acknowledgement save. Checks cancellation immediately before rename
+/// and rolls back a newly created marker (under the writer lock) if cancelled right after rename.
+pub fn acknowledge_cancellable(
+    paths: &Paths,
+    cancelled: &impl Fn() -> bool,
+) -> Result<SaveOutcome> {
+    if cancelled() {
+        return Ok(SaveOutcome::CancelledBeforeCommit);
+    }
     let deadline = Instant::now() + WRITE_TIMEOUT;
     paths.ensure_data_dir()?;
     let _writer = files::lock(&paths.data_dir().join(LOCK_NAME), deadline)?;
+    if cancelled() {
+        return Ok(SaveOutcome::CancelledBeforeCommit);
+    }
     paths.ensure_data_dir()?;
     let path = marker_path(paths);
+    let prior_missing = matches!(load_file(&path), Ok(Status::Missing));
     let marker = Marker {
         schema_version: SCHEMA_VERSION,
         notice_version: NOTICE_VERSION,
     };
     let bytes = serde_json::to_vec_pretty(&marker).context("serialize keyboard input notice")?;
-    config::replace_file(&path, &bytes, deadline, TEMP_PREFIX)?;
+    let committed =
+        config::replace_file_cancellable(&path, &bytes, deadline, TEMP_PREFIX, cancelled)?;
+    if !committed {
+        return Ok(SaveOutcome::CancelledBeforeCommit);
+    }
+    if cancelled() {
+        if prior_missing
+            && fs::remove_file(&path).is_ok()
+            && matches!(load_file(&path), Ok(Status::Missing))
+        {
+            return Ok(SaveOutcome::CancelledBeforeCommit);
+        }
+        return Ok(SaveOutcome::CommittedDuringCancel);
+    }
     match load_file(&path)? {
-        Status::Acknowledged => Ok(()),
+        Status::Acknowledged => Ok(SaveOutcome::Committed),
         Status::Missing => bail!("keyboard input notice marker missing after save"),
         Status::Invalid(reason) => {
             bail!("keyboard input notice marker failed verification after save: {reason}")
@@ -203,6 +245,33 @@ mod tests {
         acknowledge(&paths)?;
         assert_eq!(load(&paths), Status::Acknowledged);
         assert_eq!(fs::read(paths.config_path())?, config_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_acknowledgement_before_commit_leaves_no_marker() -> Result<()> {
+        let root = TestRoot::new();
+        let paths = root.paths();
+        assert_eq!(
+            acknowledge_cancellable(&paths, &|| true)?,
+            SaveOutcome::CancelledBeforeCommit
+        );
+        assert_eq!(load(&paths), Status::Missing);
+        assert!(!marker_path(&paths).exists());
+
+        // Flip cancellation on the second check (right before rename / after temp sync).
+        let calls = std::cell::Cell::new(0usize);
+        let cancel_at_rename = || {
+            let n = calls.get();
+            calls.set(n + 1);
+            n >= 2
+        };
+        assert_eq!(
+            acknowledge_cancellable(&paths, &cancel_at_rename)?,
+            SaveOutcome::CancelledBeforeCommit
+        );
+        assert_eq!(load(&paths), Status::Missing);
+        assert!(!marker_path(&paths).exists());
         Ok(())
     }
 }

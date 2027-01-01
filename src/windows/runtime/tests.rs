@@ -396,9 +396,27 @@ fn unacknowledged_ipc_retry_and_quiet_paths_fail_closed() {
     assert!(state.input.is_none());
     assert!(state.retry().is_err());
 
-    // Read-only Status, Quiet Status, Snooze, CancelSnooze and Stop stay responsive.
+    // Read-only Status, Audio Status, Quiet Status, Snooze, and CancelSnooze must reply with success.
+    let (status_cmd, status_reply) = PendingCommand::local(Command::Status {}, deadline()).unwrap();
+    state.command(status_cmd);
+    assert!(matches!(
+        status_reply.try_recv(),
+        Ok(Outcome::Success { .. })
+    ));
+    let (audio_status_cmd, audio_status_reply) = PendingCommand::local(
+        Command::Audio {
+            command: crate::audio::AudioCommand::Status,
+        },
+        deadline(),
+    )
+    .unwrap();
+    state.command(audio_status_cmd);
+    assert!(matches!(
+        audio_status_reply.try_recv(),
+        Ok(Outcome::Audio { audio })
+            if audio.availability == crate::audio::Availability::Inactive
+    ));
     for command in [
-        Command::Status {},
         Command::Quiet {
             command: crate::quiet::control::Command::Status {},
         },
@@ -411,7 +429,7 @@ fn unacknowledged_ipc_retry_and_quiet_paths_fail_closed() {
     ] {
         let (pending, reply) = PendingCommand::local(command, deadline()).unwrap();
         state.command(pending);
-        assert!(!matches!(reply.try_recv(), Ok(Outcome::Failure { .. })));
+        assert!(matches!(reply.try_recv(), Ok(Outcome::Quiet { .. })));
     }
     // Pausing when unpaused is still allowed.
     let mut unpaused = unacknowledged_state(false, crate::windows::notice::Status::Missing);
@@ -553,4 +571,146 @@ fn prepare_update_works_while_unacknowledged() {
     ));
     assert_eq!(state.engine_state(), EngineState::Stopping);
     assert!(state.input.is_none());
+}
+
+#[test]
+fn valid_marker_with_bootstrap_or_output_failure_preserves_recovery() {
+    let mut state = unacknowledged_state(false, crate::windows::notice::Status::Missing);
+    complete_with_active(
+        &mut state,
+        Completion::Ready(Prepared::BootstrapFailed {
+            error: "corrupt pack".into(),
+        }),
+    );
+    assert!(state.notice_checked);
+    assert!(state.notice_acknowledged);
+    assert!(!state.notice_required);
+    assert_eq!(state.startup_error.as_deref(), Some("corrupt pack"));
+    assert_eq!(state.engine_state(), EngineState::Failed);
+    assert!(state.input.is_none());
+    // Recovery commands are no longer blocked behind the notice gate.
+    assert!(state.retry().is_err()); // fails for missing audio owner, not notice gate
+    assert!(!state
+        .retry()
+        .unwrap_err()
+        .to_string()
+        .contains("acknowledge"));
+
+    // Invalid persisted audio_output preference during Bootstrap also keeps recovery open.
+    let (controller, wakes) = Controller::new(false).unwrap();
+    controller.set_desktop_active(true);
+    let mut bad_output = State::new(
+        Paths::isolated(Default::default()),
+        Options::default(),
+        controller.shared,
+        wakes,
+    );
+    bad_output.apply_desktop();
+    let (pending, reply) = PendingCommand::local(Command::Status {}, deadline()).unwrap();
+    bad_output.active = Some(Active {
+        ticket: Ticket::new(),
+        deadline: deadline(),
+        pending: Some(pending),
+    });
+    bad_output.complete(Completion::Ready(Prepared::Playback(
+        PlaybackChange::Pack {
+            config: Config {
+                audio_output: crate::audio::OutputPreference::Device {
+                    backend: crate::audio::Backend::PulseAudio,
+                    id: "wrong-backend".into(),
+                },
+                ..Config::default()
+            },
+            pack: SoundPack {
+                samples: Default::default(),
+                channels: 1,
+                sample_rate: 44100,
+            },
+        },
+    )));
+    assert!(bad_output.notice_checked);
+    assert!(bad_output.notice_acknowledged);
+    assert!(!bad_output.notice_required);
+    assert!(bad_output.input.is_none());
+    assert!(matches!(
+        reply.try_recv(),
+        Ok(Outcome::Failure {
+            code: ErrorCode::Unavailable,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn cancelled_or_timed_out_notice_save_reconciles_durable_marker_honestly() {
+    // 1. Timeout without durable marker surfaces an error and stays unacknowledged.
+    let mut state = unacknowledged_state(false, crate::windows::notice::Status::Missing);
+    state.notice_saving = true;
+    complete_with_active(
+        &mut state,
+        Completion::Ready(Prepared::NoticeSaveCancelled { durable: false }),
+    );
+    assert!(!state.notice_saving);
+    assert!(!state.notice_acknowledged);
+    assert!(state.notice_required);
+    assert!(state.notice_error.as_deref().unwrap().contains("timed out"));
+
+    // 2. Shutdown racing with a durable write reports failure instead of clean unacked exit.
+    let mut stopping = unacknowledged_state(false, crate::windows::notice::Status::Missing);
+    stopping.notice_saving = true;
+    stopping.begin_stop();
+    complete_with_active(
+        &mut stopping,
+        Completion::Ready(Prepared::NoticeSaveCancelled { durable: true }),
+    );
+    assert!(stopping.notice_acknowledged);
+    assert!(stopping.input.is_none());
+    assert!(stopping
+        .failure
+        .as_deref()
+        .unwrap()
+        .contains("completed on disk"));
+
+    // 3. Clean cancel before commit leaves no failure and no Input.
+    let mut clean_stop = unacknowledged_state(false, crate::windows::notice::Status::Missing);
+    clean_stop.notice_saving = true;
+    clean_stop.begin_stop();
+    complete_with_active(
+        &mut clean_stop,
+        Completion::Ready(Prepared::NoticeSaveCancelled { durable: false }),
+    );
+    assert!(!clean_stop.notice_acknowledged);
+    assert!(clean_stop.input.is_none());
+    assert!(clean_stop.failure.is_none());
+}
+
+#[test]
+fn background_and_locked_unacknowledged_launches_preserve_manual_pause() {
+    for (background, desktop_active) in [(true, true), (false, false)] {
+        let (controller, wakes) = Controller::new(false).unwrap();
+        controller.set_desktop_active(desktop_active);
+        let mut state = State::new(
+            Paths::isolated(Default::default()),
+            Options {
+                background,
+                ..Options::default()
+            },
+            controller.shared,
+            wakes,
+        );
+        state.apply_desktop();
+        complete_with_active(
+            &mut state,
+            Completion::Ready(Prepared::NoticeRequired {
+                config: None,
+                config_error: None,
+                status: crate::windows::notice::Status::Missing,
+            }),
+        );
+        assert!(
+            state.quiet.reasons().manual_paused,
+            "background={background} desktop_active={desktop_active} must set manual Pause"
+        );
+        assert!(state.input.is_none());
+    }
 }

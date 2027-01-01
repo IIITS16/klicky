@@ -74,15 +74,20 @@ pub fn run_entry() -> Result<()> {
         paused: bool,
         #[arg(long, hide = true)]
         background: bool,
+        #[arg(long, hide = true, conflicts_with = "background")]
+        interactive: bool,
         #[arg(long)]
         benchmark: bool,
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
         seconds: Option<u64>,
     }
     let args = Args::parse();
+    // Treat no-argument launches (existing login shortcuts and Store StartupTask)
+    // as background so sign-in never steals focus or auto-resumes after acknowledgement.
+    let background = args.background || !args.interactive;
     run(Options {
         paused: args.paused,
-        background: args.background,
+        background,
         benchmark: args.benchmark,
         duration: args.seconds.map(Duration::from_secs),
     })
@@ -588,7 +593,11 @@ fn update_view(hwnd: HWND) -> Result<()> {
             if dialog.is_closed() {
                 state.notice_dialog.take();
             } else {
-                dialog.update(state.view.notice_saving, state.view.notice_error.clone());
+                dialog.update(
+                    state.view.paused,
+                    state.view.notice_saving,
+                    state.view.notice_error.clone(),
+                );
             }
             false
         } else if state.view.notice_checked && !state.auto_notice_handled {
@@ -635,11 +644,14 @@ pub(super) fn open_notice_dialog(hwnd: HWND) {
         }
         return;
     }
-    let (controller, paused_launch, saving, error, allowed) = {
+    let (controller, stay_paused, saving, error, allowed) = {
         let state = state_ref(hwnd).borrow();
         (
             state.controller.clone(),
-            state.paused_launch,
+            state.view.paused
+                || state.paused_launch
+                || state.background_launch
+                || !state.session.active(),
             state.view.notice_saving,
             state.view.notice_error.clone(),
             state.view.notice_required && !state.view.finished,
@@ -648,7 +660,7 @@ pub(super) fn open_notice_dialog(hwnd: HWND) {
     if !allowed {
         return;
     }
-    match NoticeDialog::show(controller, paused_launch, saving, error) {
+    match NoticeDialog::show(controller, stay_paused, saving, error) {
         Ok(dialog) => {
             state_ref(hwnd).borrow_mut().notice_dialog = Some(dialog);
         }
@@ -803,7 +815,10 @@ fn try_icon(hwnd: HWND) -> Result<()> {
     let (added, tip) = {
         let state = state_ref(hwnd).borrow();
         let tip = if state.view.notice_required {
-            "Klicky: Input notice required | Paused".to_owned()
+            format!(
+                "Klicky: Input notice required | {}",
+                label(state.view.snapshot.state)
+            )
         } else {
             format!(
                 "Klicky: {} | {} | {:.0}%",

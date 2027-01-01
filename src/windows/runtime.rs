@@ -33,6 +33,7 @@ const STOP_LIMIT: Duration = Duration::from_secs(3);
 const BOOT_LIMIT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
+#[non_exhaustive]
 pub struct Options {
     pub paused: bool,
     pub background: bool,
@@ -54,6 +55,7 @@ pub struct Diagnostics {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct View {
     pub snapshot: Snapshot,
     pub audio: crate::audio::AudioStatus,
@@ -76,6 +78,7 @@ struct Shared {
     changed: OwnedHandle,
     stop: AtomicBool,
     desktop_active: AtomicBool,
+    desktop_checked: AtomicBool,
     desktop_epoch: AtomicU64,
     notice_ack_requested: AtomicBool,
     wake: Sender<()>,
@@ -122,6 +125,7 @@ impl Controller {
             changed: unsafe { OwnedHandle::from_raw_handle(changed.0) },
             stop: AtomicBool::new(false),
             desktop_active: AtomicBool::new(false),
+            desktop_checked: AtomicBool::new(false),
             desktop_epoch: AtomicU64::new(0),
             notice_ack_requested: AtomicBool::new(false),
             wake,
@@ -161,6 +165,7 @@ impl Controller {
     }
     pub fn set_desktop_active(&self, active: bool) {
         self.shared.desktop_active.store(active, Ordering::Release);
+        self.shared.desktop_checked.store(true, Ordering::Release);
         self.shared.desktop_epoch.fetch_add(1, Ordering::AcqRel);
         let _ = self.shared.wake.try_send(());
     }
@@ -644,6 +649,12 @@ impl State {
         if epoch != self.desktop_epoch {
             self.dirty = true;
             self.desktop_epoch = epoch;
+            if self.notice_checked
+                && !self.notice_acknowledged
+                && !self.shared.desktop_active.load(Ordering::Acquire)
+            {
+                self.quiet.set_manual_paused(true);
+            }
             if let Some(input) = &self.input {
                 if let Err(error) = input.reset() {
                     self.fault = Some(format!("{error:#}"));

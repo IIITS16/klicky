@@ -142,6 +142,21 @@ pub(super) fn replace_file(
     deadline: Instant,
     prefix: &str,
 ) -> Result<()> {
+    let _ = replace_file_cancellable(path, contents, deadline, prefix, &|| false)?;
+    Ok(())
+}
+
+/// Returns Ok(false) if cancelled before the final rename (leaving destination untouched).
+pub(super) fn replace_file_cancellable(
+    path: &Path,
+    contents: &[u8],
+    deadline: Instant,
+    prefix: &str,
+    cancelled: &impl Fn() -> bool,
+) -> Result<bool> {
+    if cancelled() {
+        return Ok(false);
+    }
     let parent = path.parent().context("configuration has no parent")?;
     let mut temporary = None;
     for _ in 0..64 {
@@ -179,11 +194,17 @@ pub(super) fn replace_file(
     file.sync_all()?;
     drop(file);
     loop {
+        if cancelled() {
+            return Ok(false);
+        }
         files::check_file_if_present(path)?;
+        if cancelled() {
+            return Ok(false);
+        }
         match fs::rename(&temporary.path, path) {
             Ok(()) => {
                 temporary.remove_on_drop = false;
-                return Ok(());
+                return Ok(true);
             }
             Err(error) if files::sharing_violation(&error) && Instant::now() < deadline => {
                 thread::sleep(files::RETRY_INTERVAL)
