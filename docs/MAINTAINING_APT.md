@@ -40,7 +40,7 @@ Never commit private keys, passphrases, or revocation certificates.
 
 ## Publication
 
-[The APT workflow](../.github/workflows/apt-repository.yml) publishes through the existing GitHub Pages artifact and deploy job. It runs on manual dispatch or a push to the workflow's listed `master` paths (including the website, public media and install/uninstall scripts). It requires a published stable release and checks draft/prerelease flags as well as the numeric tag and assets. Pull requests never receive signing secrets and cannot publish the repository.
+[The APT workflow](../.github/workflows/apt-repository.yml) publishes through the existing GitHub Pages artifact and deploy job. It runs on manual dispatch or a push to the workflow's listed `master` paths (including the website, public media and install/uninstall scripts). It requires a published stable release and checks draft/prerelease flags as well as the numeric tag and assets. Pull requests never receive signing secrets and cannot publish the repository. The build checks out full history so the changelog page can read each release's notes at its tag.
 
 **Build, release publication and APT promotion are separate steps.** [The release workflow](../.github/workflows/release.yml) produces an Actions candidate artifact; it does not publish a GitHub release. After the [release checklist](PACKAGING.md#release-checklist), publish the stable release with its verified assets, then dispatch APT on `master`. Release events no longer build a second, non-deployable Pages artifact.
 
