@@ -407,6 +407,10 @@ fn open_policy(url: &str) -> Result<()> {
     Ok(())
 }
 
+fn should_close_on_cancel(saving: bool) -> bool {
+    !saving
+}
+
 fn request_cancel(state: &RefCell<DialogState>) {
     let mut guard = state.borrow_mut();
     if guard.saving {
@@ -418,7 +422,7 @@ fn request_cancel(state: &RefCell<DialogState>) {
             let _ = EnableWindow(guard.enable_hwnd, false);
         }
     }
-    if !guard.saving {
+    if should_close_on_cancel(guard.saving) {
         guard.closed = true;
     }
     guard.controller.request_stop();
@@ -820,6 +824,9 @@ mod tests {
         assert!(status_text(false, false, false, None).contains("unregistered"));
         assert!(status_text(true, true, false, None).contains("Saving"));
         assert!(status_text(true, true, true, None).contains("Cancelling"));
+        assert!(status_text(false, false, true, Some("late error")).contains("Cancelling"));
         assert!(status_text(false, false, false, Some("disk full")).contains("disk full"));
+        assert!(!should_close_on_cancel(true));
+        assert!(should_close_on_cancel(false));
     }
 }

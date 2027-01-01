@@ -810,6 +810,36 @@ fn cancelled_or_timed_out_notice_save_reconciles_durable_marker_honestly() {
     assert!(!clean_stop.notice_acknowledged);
     assert!(clean_stop.input.is_none());
     assert!(clean_stop.failure.is_none());
+
+    // 4. Worker Cancelled(Target::Notice) during shutdown stays unacknowledged with no failure.
+    let mut cancelled_stop = unacknowledged_state(false, crate::windows::notice::Status::Missing);
+    cancelled_stop.notice_saving = true;
+    cancelled_stop.begin_stop();
+    complete_with_active(&mut cancelled_stop, Completion::Cancelled(Target::Notice));
+    assert!(!cancelled_stop.notice_saving);
+    assert!(!cancelled_stop.notice_acknowledged);
+    assert!(cancelled_stop.notice_required);
+    assert!(cancelled_stop.input.is_none());
+    assert!(cancelled_stop.failure.is_none());
+
+    // 5. Late durable NoticeAcknowledged arriving during shutdown reports failure and skips Input.
+    let mut late_durable_stop =
+        unacknowledged_state(false, crate::windows::notice::Status::Missing);
+    late_durable_stop.notice_saving = true;
+    late_durable_stop.begin_stop();
+    complete_with_active(
+        &mut late_durable_stop,
+        Completion::Ready(Prepared::NoticeAcknowledged),
+    );
+    assert!(!late_durable_stop.notice_saving);
+    assert!(late_durable_stop.notice_acknowledged);
+    assert!(!late_durable_stop.notice_required);
+    assert!(late_durable_stop.input.is_none());
+    assert!(late_durable_stop
+        .failure
+        .as_deref()
+        .unwrap()
+        .contains("completed on disk"));
 }
 
 #[test]
